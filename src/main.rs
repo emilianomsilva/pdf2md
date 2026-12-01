@@ -1,33 +1,35 @@
-use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
 use pdf_inspector::{MarkdownOptions, MarkdownProfile, PdfOptions};
+mod ui;
 
 const USAGE: &str = "\
 usage:
   pdf2md <input.pdf> [<output.md>]
   pdf2md -i <input.pdf> [-o <output.md>]
-  pdf2md -r <dir>                          one .md per PDF, mirroring the tree
-  pdf2md -r <dir> -o <out.md> --aggregate  every PDF under <dir> into ONE markdown
-  pdf2md -r <dir> --jobs <n>               cap concurrent conversions (default: automatic)
+  pdf2md -r <source-dir> [-o <output-dir>]
+  pdf2md -r <source-dir> -o <output.md> --aggregate
 
 flags:
-  -i, --input <file.pdf>    input PDF
-  -o, --output <file.md>    output markdown path
-  -r, --recursive <dir>     process every *.pdf under <dir>, recursively
-  -a, --aggregate           merge all recursive inputs into a single output (-o required)
-      --jobs <n>             maximum concurrent files; 1 disables parallelism
-      --images              include image placeholders in the output
-      --page-markers        insert <!-- Page N --> markers between pages
-      --password <pwd>      password for protected PDFs
-  -h, --help                show this help
+  -i, --input <file.pdf>    Input PDF file
+  -o, --output <path>       Output Markdown file, or output directory in recursive mode
+  -r, --recursive <dir>     Convert every PDF under <dir>, recursively
+  -a, --aggregate           Combine recursive inputs into one Markdown file (requires -o)
+      --jobs <n>            Maximum concurrent conversions
+                            (default: automatic, limited by available CPU and memory)
+      --images              Include image placeholders in the output
+      --page-markers        Insert <!-- Page N --> markers between pages
+      --password <pwd>      Password for a protected PDF
+  -h, --help                Show this help
 
-without an explicit output, each input.pdf produces an input.md beside it";
+By default, Markdown files are written beside their PDFs. In recursive mode, -o selects an
+output directory and preserves the source folder structure. With --aggregate, -o selects one
+output Markdown file.";
 
 struct Config {
     input: Option<PathBuf>,
@@ -123,8 +125,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Config, String> 
             if output_flag.is_none() {
                 return Err("--aggregate requires --output".into());
             }
-        } else if output_flag.is_some() {
-            return Err("--output with --recursive also requires --aggregate".into());
         }
         cfg.output = output_flag;
         return Ok(cfg);
@@ -228,72 +228,205 @@ fn collect_pdfs(root: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+fn recursive_output_path(
+    pdf: &Path,
+    root: &Path,
+    output_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(output_dir) = output_dir {
+        let relative = pdf
+            .strip_prefix(root)
+            .map_err(|_| format!("{} is not under {}", pdf.display(), root.display()))?;
+        Ok(output_dir.join(relative).with_extension("md"))
+    } else {
+        Ok(pdf.with_extension("md"))
+    }
+}
+
 fn memory_snapshot() -> (u64, u64, u64) {
     let mut system = System::new();
     system.refresh_memory();
+    let cgroup = system.cgroup_limits();
+    let total = cgroup
+        .as_ref()
+        .map(|m| m.total_memory)
+        .filter(|m| *m > 0)
+        .unwrap_or_else(|| system.total_memory());
+    let available = cgroup
+        .as_ref()
+        .map(|m| m.free_memory)
+        .unwrap_or_else(|| system.available_memory());
     let pid = Pid::from_u32(std::process::id());
     system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
     let rss = system.process(pid).map(|p| p.memory()).unwrap_or(0);
-    (system.total_memory(), system.available_memory(), rss)
+    (total, available, rss)
 }
 
-// Processes files in bounded waves. The observed RSS increase per completed
-// conversion is used to size subsequent waves against a 50% total-RAM budget.
-fn convert_paths_adaptive(pdfs: &[PathBuf], cfg: &Config) -> Vec<Result<String, String>> {
-    let (total_mem, _, baseline_rss) = memory_snapshot();
+#[derive(Default)]
+struct Scheduler {
+    next: usize,
+    completed: usize,
+    active: usize,
+    limit: usize,
+    reason: String,
+    stopped: bool,
+}
+
+// Persistent workers consult a live admission limit. The supervisor updates
+// that limit from process RSS, system/cgroup headroom, CPU count, and --jobs.
+fn convert_paths_adaptive(
+    pdfs: &[PathBuf],
+    cfg: &Config,
+    ui_state: Option<&Arc<Mutex<ui::UiState>>>,
+) -> Vec<Result<String, String>> {
+    let (_, _, baseline_rss) = memory_snapshot();
     let cpu_cap = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1);
     let job_cap = cfg.jobs.unwrap_or(cpu_cap).min(cpu_cap).max(1);
-    let budget = total_mem / 2;
-    let mut per_job_estimate = 512 * 1024 * 1024u64;
-    let mut results: Vec<Option<Result<String, String>>> = (0..pdfs.len()).map(|_| None).collect();
-    let mut next = 0;
+    let mut estimate = 256 * 1024 * 1024u64;
+    let scheduler = Arc::new((
+        Mutex::new(Scheduler {
+            limit: 1,
+            reason: "calibrating memory".into(),
+            ..Scheduler::default()
+        }),
+        Condvar::new(),
+    ));
+    let results = Arc::new(Mutex::new(
+        (0..pdfs.len())
+            .map(|_| None)
+            .collect::<Vec<Option<Result<String, String>>>>(),
+    ));
 
-    while next < pdfs.len() {
-        let (_, available, rss) = memory_snapshot();
-        let app_used = rss.saturating_sub(baseline_rss);
-        let budget_left = budget.saturating_sub(baseline_rss.saturating_add(app_used));
-        let memory_jobs = ((budget_left.min(available)) / per_job_estimate).max(1) as usize;
-        let wave = (pdfs.len() - next).min(job_cap).min(memory_jobs).max(1);
-        let indices: Vec<usize> = (next..next + wave).collect();
-        let before = rss;
-        let peak = Arc::new(AtomicU64::new(rss));
-        let running = Arc::new(AtomicBool::new(true));
-        let (batch, peak_rss) = std::thread::scope(|scope| {
-            let peak_sampler = Arc::clone(&peak);
-            let running_sampler = Arc::clone(&running);
-            let sampler = scope.spawn(move || {
-                while running_sampler.load(Ordering::Relaxed) {
-                    let sample = memory_snapshot().2;
-                    peak_sampler.fetch_max(sample, Ordering::Relaxed);
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+    std::thread::scope(|scope| {
+        for _ in 0..job_cap {
+            let scheduler = Arc::clone(&scheduler);
+            let results = Arc::clone(&results);
+            scope.spawn(move || loop {
+                let index = {
+                    let (lock, signal) = &*scheduler;
+                    let mut state = lock.lock().unwrap();
+                    while !state.stopped
+                        && (state.next >= pdfs.len() || state.active >= state.limit)
+                    {
+                        state = signal.wait(state).unwrap();
+                    }
+                    if state.stopped || state.next >= pdfs.len() {
+                        return;
+                    }
+                    let index = state.next;
+                    state.next += 1;
+                    state.active += 1;
+                    index
+                };
+                let name = pdfs[index]
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                if let Some(ui) = ui_state {
+                    if let Ok(mut ui) = ui.lock() {
+                        ui.begin(name.clone());
+                    }
                 }
-                peak_sampler.load(Ordering::Relaxed)
+                let result = extract_markdown(&pdfs[index], cfg);
+                if let Some(ui) = ui_state {
+                    if let Ok(mut ui) = ui.lock() {
+                        ui.finish(&name, result.as_ref().err().map(|e| format!("{name}: {e}")));
+                    }
+                }
+                results.lock().unwrap()[index] = Some(result);
+                let (lock, signal) = &*scheduler;
+                let mut state = lock.lock().unwrap();
+                state.active -= 1;
+                state.completed += 1;
+                signal.notify_all();
             });
-            let results: Vec<(usize, Result<String, String>)> = indices
-                .par_iter()
-                .map(|&i| (i, extract_markdown(&pdfs[i], cfg)))
-                .collect();
-            running.store(false, Ordering::Relaxed);
-            let peak = sampler.join().unwrap_or(rss);
-            (results, peak)
-        });
-        for (index, result) in batch {
-            results[index] = Some(result);
         }
-        let increase = peak_rss.saturating_sub(before);
-        if wave > 0 && increase > 0 {
-            per_job_estimate = per_job_estimate
-                .max(increase / wave as u64)
-                .max(64 * 1024 * 1024);
+
+        loop {
+            let (total, available, rss) = memory_snapshot();
+            let (lock, signal) = &*scheduler;
+            let mut state = lock.lock().unwrap();
+            if state.completed >= pdfs.len() {
+                state.stopped = true;
+                signal.notify_all();
+                break;
+            }
+            let active = state.active;
+            let used_estimate = rss.saturating_sub(baseline_rss);
+            if active > 0 && used_estimate > 0 {
+                let observed = used_estimate / active as u64;
+                let guarded = observed.saturating_mul(5) / 4;
+                estimate = ((estimate.saturating_mul(3) + guarded) / 4)
+                    .clamp(64 * 1024 * 1024, total.max(64 * 1024 * 1024));
+            }
+            let budget = total / 2;
+            let app_headroom = budget.saturating_sub(rss);
+            let reserve = (total / 10).max(512 * 1024 * 1024);
+            let system_headroom = available.saturating_sub(reserve);
+            let by_app = (app_headroom / estimate) as usize;
+            let by_system = (system_headroom / estimate) as usize;
+            let memory_limit = by_app.min(by_system);
+            let mut limit = memory_limit.min(cpu_cap).min(job_cap);
+            if active == 0 && limit == 0 {
+                limit = 1;
+            }
+            let reason = if memory_limit < job_cap {
+                if by_app <= by_system {
+                    "App memory (50%)"
+                } else {
+                    "Available memory"
+                }
+            } else if cfg.jobs.map(|n| n < cpu_cap).unwrap_or(false) {
+                "--jobs"
+            } else {
+                "CPU"
+            }
+            .to_string();
+            state.limit = limit;
+            state.reason = reason.clone();
+            signal.notify_all();
+            drop(state);
+            if let Some(ui) = ui_state {
+                if let Ok(mut ui) = ui.lock() {
+                    ui.scheduler(limit, reason);
+                    ui.memory = format!("{} / {}", bytes(rss), bytes(budget));
+                    ui.system_memory =
+                        format!("{} free / {} total", bytes(available), bytes(total));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        next += wave;
-    }
-    results.into_iter().map(Option::unwrap).collect()
+    });
+    Arc::try_unwrap(results)
+        .ok()
+        .unwrap()
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(Option::unwrap)
+        .collect()
 }
 
-fn run_aggregate(root: &Path, pdfs: &[PathBuf], cfg: &Config) -> Result<(), ()> {
+fn bytes(value: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut number = value as f64;
+    let mut unit = 0;
+    while number >= 1024.0 && unit < UNITS.len() - 1 {
+        number /= 1024.0;
+        unit += 1;
+    }
+    format!("{number:.1} {}", UNITS[unit])
+}
+
+fn run_aggregate(
+    root: &Path,
+    pdfs: &[PathBuf],
+    cfg: &Config,
+    ui_state: Option<&Arc<std::sync::Mutex<ui::UiState>>>,
+) -> Result<(), ()> {
     let output = cfg
         .output
         .as_deref()
@@ -301,7 +434,8 @@ fn run_aggregate(root: &Path, pdfs: &[PathBuf], cfg: &Config) -> Result<(), ()> 
     let mut document = String::new();
     let mut converted = 0usize;
     let mut failures = 0usize;
-    for (pdf, result) in pdfs.iter().zip(convert_paths_adaptive(pdfs, cfg)) {
+    let mut input_bytes = 0u64;
+    for (pdf, result) in pdfs.iter().zip(convert_paths_adaptive(pdfs, cfg, ui_state)) {
         match result {
             Ok(markdown) => {
                 if converted > 0 {
@@ -314,27 +448,48 @@ fn run_aggregate(root: &Path, pdfs: &[PathBuf], cfg: &Config) -> Result<(), ()> 
                 document.push_str(markdown.trim());
                 document.push('\n');
                 converted += 1;
+                input_bytes += fs::metadata(pdf)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
             }
             Err(message) => {
-                eprintln!("pdf2md: {}: {} (skipped)", pdf.display(), message);
+                if ui_state.is_none() {
+                    eprintln!("pdf2md: {}: {} (skipped)", pdf.display(), message);
+                }
                 failures += 1;
             }
         }
     }
     if converted == 0 {
-        eprintln!("pdf2md: every input failed; nothing written");
+        if ui_state.is_none() {
+            eprintln!("pdf2md: every input failed; nothing written");
+        }
         return Err(());
     }
     if let Err(message) = write_output(output, &document) {
-        eprintln!("pdf2md: {message}");
+        if let Some(state) = ui_state {
+            if let Ok(mut state) = state.lock() {
+                state.output_failure(format!("{}: {message}", output.display()));
+            }
+        }
+        if ui_state.is_none() {
+            eprintln!("pdf2md: {message}");
+        }
         return Err(());
     }
-    println!(
-        "{converted}/{total} PDFs -> {} ({} bytes)",
-        output.display(),
-        document.len(),
-        total = pdfs.len()
-    );
+    if let Some(state) = ui_state {
+        if let Ok(mut state) = state.lock() {
+            state.record_sizes(input_bytes, document.len() as u64);
+        }
+    }
+    if ui_state.is_none() {
+        println!(
+            "{converted}/{total} PDFs -> {} ({} bytes)",
+            output.display(),
+            document.len(),
+            total = pdfs.len()
+        );
+    }
     if failures == 0 {
         Ok(())
     } else {
@@ -342,7 +497,11 @@ fn run_aggregate(root: &Path, pdfs: &[PathBuf], cfg: &Config) -> Result<(), ()> 
     }
 }
 
-fn run_recursive(root: &Path, cfg: &Config) -> Result<(), ()> {
+fn run_recursive_inner(
+    root: &Path,
+    cfg: &Config,
+    ui_state: Option<&Arc<std::sync::Mutex<ui::UiState>>>,
+) -> Result<(), ()> {
     let mut pdfs = Vec::new();
     if let Err(message) = collect_pdfs(root, &mut pdfs) {
         eprintln!("pdf2md: {message}");
@@ -353,25 +512,53 @@ fn run_recursive(root: &Path, cfg: &Config) -> Result<(), ()> {
         return Err(());
     }
     if cfg.aggregate {
-        return run_aggregate(root, &pdfs, cfg);
+        return run_aggregate(root, &pdfs, cfg, ui_state);
     }
     let mut failures = false;
-    let results = convert_paths_adaptive(&pdfs, cfg);
+    let results = convert_paths_adaptive(&pdfs, cfg, ui_state);
     for (pdf, result) in pdfs.iter().zip(results) {
-        let output = pdf.with_extension("md");
+        let output = match recursive_output_path(pdf, root, cfg.output.as_deref()) {
+            Ok(output) => output,
+            Err(message) => {
+                if ui_state.is_none() {
+                    eprintln!("pdf2md: {}: {}", pdf.display(), message);
+                }
+                failures = true;
+                continue;
+            }
+        };
         match result.and_then(|markdown| {
-            write_output(&output, &markdown)?;
-            println!(
-                "{} -> {} ({} bytes)",
-                pdf.display(),
-                output.display(),
-                markdown.len()
-            );
+            if let Err(message) = write_output(&output, &markdown) {
+                if let Some(state) = ui_state {
+                    if let Ok(mut state) = state.lock() {
+                        state.output_failure(format!("{}: {message}", output.display()));
+                    }
+                }
+                return Err(message);
+            }
+            if let Some(state) = ui_state {
+                let input_bytes = fs::metadata(pdf)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                if let Ok(mut state) = state.lock() {
+                    state.record_sizes(input_bytes, markdown.len() as u64);
+                }
+            }
+            if ui_state.is_none() {
+                println!(
+                    "{} -> {} ({} bytes)",
+                    pdf.display(),
+                    output.display(),
+                    markdown.len()
+                );
+            }
             Ok(())
         }) {
             Ok(()) => {}
             Err(message) => {
-                eprintln!("pdf2md: {}: {}", pdf.display(), message);
+                if ui_state.is_none() {
+                    eprintln!("pdf2md: {}: {}", pdf.display(), message);
+                }
                 failures = true;
             }
         }
@@ -381,6 +568,33 @@ fn run_recursive(root: &Path, cfg: &Config) -> Result<(), ()> {
     } else {
         Ok(())
     }
+}
+
+fn run_recursive(root: &Path, cfg: &Config) -> Result<(), ()> {
+    let interactive = ui::terminal_available();
+    let pdfs = if interactive {
+        let mut paths = Vec::new();
+        if collect_pdfs(root, &mut paths).is_ok() && !paths.is_empty() {
+            Some(paths)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let state = pdfs.map(|paths| Arc::new(std::sync::Mutex::new(ui::UiState::new(paths.len()))));
+    let done = Arc::new(AtomicBool::new(false));
+    let ui_thread = state.as_ref().map(|state| {
+        let state = Arc::clone(state);
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || ui::run(state, done))
+    });
+    let result = run_recursive_inner(root, cfg, state.as_ref());
+    done.store(true, Ordering::Release);
+    if let Some(thread) = ui_thread {
+        let _ = thread.join();
+    }
+    result
 }
 
 fn main() -> ExitCode {
