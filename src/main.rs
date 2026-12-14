@@ -244,7 +244,9 @@ fn recursive_output_path(
 }
 
 fn memory_snapshot() -> (u64, u64, u64) {
-    let mut system = System::new();
+    let Ok(mut system) = System::new() else {
+        return (0, 0, 0);
+    };
     system.refresh_memory();
     let cgroup = system.cgroup_limits();
     let total = cgroup

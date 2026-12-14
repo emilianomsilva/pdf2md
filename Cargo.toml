@@ -2,15 +2,15 @@
 name = "pdf2md"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "AGPL-3.0-or-later"
 description = "Standalone integral PDF to Markdown extractor"
 
 [dependencies]
-crossterm = "0.28"
-pdf-inspector = "1.27.1"
-ratatui = "0.29"
-sysinfo = "0.37.2"
+crossterm = "0.29"
+pdf-inspector = "1.27.2"
+ratatui = "0.30"
+sysinfo = "0.40"
 
 [profile.release]
 lto = true
